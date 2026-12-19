@@ -7,6 +7,10 @@
 //! mint on `/run/evo/kiosk.sock`, inject bearer into `localStorage.evoBearer`,
 //! navigate to local UI. See docs/KIOSK.md.
 //!
+//! While the blank flag file exists (`evo-kiosk-screen` creates it
+//! when the screen sleeps without powering the output off) a black
+//! cover hides the page and takes all input.
+//!
 //! Environment:
 //!   KIOSK_URL              URL to load (default http://127.0.0.1/)
 //!   KIOSK_ZOOM             WebKit zoom level float (default 1.0)
@@ -22,9 +26,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use evo_kiosk_browser::{
-    kiosk_sock_path, local_storage_inject_script, mint_with_retry, navigation_allowed,
-    parse_allowed_origin, probe_bearer, renew_at_ms, BearerState, MintedSession, WatchAction,
-    BEARER,
+    blank_flag_path, blank_requested, blank_shown_path, kiosk_sock_path,
+    local_storage_inject_script, mint_with_retry, navigation_allowed, parse_allowed_origin,
+    probe_bearer, record_cover_shown, renew_at_ms, BearerState, MintedSession, WatchAction, BEARER,
 };
 use gio::prelude::*;
 use gio::ApplicationFlags;
@@ -215,6 +219,80 @@ fn install_calibrate_trigger_watcher(webview: &WebView) {
             ControlFlow::Continue
         },
     );
+}
+
+/// How often the shell looks for the blank flag. Bounds how long a
+/// touch takes to bring the page back.
+const BLANK_POLL_MS: u64 = 200;
+
+/// The black cover shown while the screen is blank. Hidden until
+/// the flag appears.
+fn build_blank_cover() -> gtk::DrawingArea {
+    let cover = gtk::DrawingArea::new();
+    cover.set_hexpand(true);
+    cover.set_vexpand(true);
+    cover.set_focusable(true);
+    // No pointer image over a blank screen, whatever the cursor
+    // setting is for the page.
+    cover.set_cursor_from_name(Some("none"));
+    cover.set_draw_func(|_area, cr, _width, _height| {
+        cr.set_source_rgb(0.0, 0.0, 0.0);
+        let _ = cr.paint();
+    });
+    cover.set_visible(false);
+    cover
+}
+
+/// Show the cover while the blank flag exists and hide it when the
+/// flag goes.
+///
+/// The cover is stacked on the WebView, so while it is visible it
+/// receives every pointer and touch event and the page receives
+/// none. Keyboard focus moves to the cover as well, which ends the
+/// page's text input and lets an on-screen keyboard retract; focus
+/// returns to the WebView when the cover is hidden.
+fn install_blank_watcher(cover: &gtk::DrawingArea, webview: &WebView) {
+    let flag = blank_flag_path();
+    log_line(&format!(
+        "blank watcher: polling {} every {BLANK_POLL_MS}ms",
+        flag.display()
+    ));
+
+    // Answer file: present exactly while the cover is mapped. A new
+    // shell starts with the cover hidden, so an answer left by a
+    // previous process is removed first.
+    let shown_file = blank_shown_path(&flag);
+    let _ = record_cover_shown(&shown_file, false);
+    let on_map = shown_file.clone();
+    cover.connect_map(move |_| {
+        if let Err(e) = record_cover_shown(&on_map, true) {
+            log_line(&format!(
+                "screen blank: cannot write {}: {e}",
+                on_map.display()
+            ));
+        }
+    });
+    let on_unmap = shown_file;
+    cover.connect_unmap(move |_| {
+        let _ = record_cover_shown(&on_unmap, false);
+    });
+
+    let cover = cover.clone();
+    let webview = webview.clone();
+    glib::timeout_add_local(Duration::from_millis(BLANK_POLL_MS), move || {
+        let want = blank_requested(&flag);
+        if want != cover.is_visible() {
+            cover.set_visible(want);
+            if want {
+                log_line("screen blank: cover shown");
+                cover.grab_focus();
+            } else {
+                log_line("screen blank: cover hidden");
+                webview.grab_focus();
+            }
+        }
+        ControlFlow::Continue
+    });
 }
 
 /// Read `mtime` on the trigger file. Returns `None` if the file
@@ -554,7 +632,13 @@ fn build_ui(app: &Application, url: &str, zoom: f64, reason: &str) {
         });
     });
 
-    window.set_child(Some(&webview));
+    // The page with the blank cover stacked on it.
+    let cover = build_blank_cover();
+    let overlay = gtk::Overlay::new();
+    overlay.set_child(Some(&webview));
+    overlay.add_overlay(&cover);
+    window.set_child(Some(&overlay));
+    install_blank_watcher(&cover, &webview);
 
     let window_for_notify = window.clone();
     window.connect_maximized_notify(move |w| {

@@ -30,7 +30,7 @@ non-headless boot
 | TOML defaults | `/etc/evo/kiosk.toml` |
 | Runtime overlays | `/var/lib/evo/settings/kiosk/<key>` |
 | labwc config | `/etc/evo/labwc/rc.xml` |
-| Helpers | `/usr/local/bin/evo-kiosk-{preflight,launch,session,browser}` |
+| Helpers | `/usr/local/bin/evo-kiosk-{preflight,launch,session,browser,watch-settings,screen}` |
 | Mint socket | `/run/evo/kiosk.sock` (override: `EVO_KIOSK_SOCK`) |
 | Unit | `evo-kiosk.service` |
 | Runtime dir | `/run/evo-kiosk` (systemd `RuntimeDirectory`) |
@@ -73,6 +73,53 @@ Overlays are single-line files under `/var/lib/evo/settings/kiosk/`. Overlay win
 | `zoom` | float or `auto` | WebKit page zoom |
 | `scale` | float or `auto` | wlroots output scale via wlr-randr |
 | `xkb_layout` | XKB code | Passed as `WLR_XKB_LAYOUT` |
+| `sleep_timeout_seconds` | integer, `0` or 5 and above | Idle seconds before the screen sleeps; `0` never sleeps. Default `120` |
+| `sleep_inhibit_while_playing` | `true` / `false` | Keep the screen awake while something plays. Default `true` |
+| `sleep_method` | `auto` / `power_off` / `blank` | How the screen sleeps; see Screen sleep. Default `auto` |
+
+## Screen sleep
+
+`evo-kiosk-watch-settings` keeps one `swayidle` process armed with the effective timeout. `swayidle` calls `evo-kiosk-screen sleep` when the timeout passes without input and `evo-kiosk-screen wake` on the next touch, key or pointer event. Applied live; no kiosk restart.
+
+The effective timeout is `sleep_timeout_seconds`, or disabled while `sleep_inhibit_while_playing` is `true` and playback is active (`sleep_inhibit_active`, written by the audio side). When playback starts while the screen is asleep, the screen wakes. A settings write that changes neither the effective timeout nor `sleep_method` leaves the running timer alone: the idle countdown is not reset and a sleeping screen is not woken.
+
+The screen sleeps in one of two ways:
+
+| Method | What happens | Wake |
+| --- | --- | --- |
+| `power_off` | The output is switched off (`wlopm`), a full modeset; the panel loses its signal and goes to standby | The output is switched back on, a full modeset |
+| `blank` | The output stays driven; `evo-kiosk-browser` covers the page with a black surface. The panel stays lit | The cover is removed; no modeset |
+
+With `blank`, the touch that wakes the screen is taken by the cover and does not reach the page. With `power_off`, input is delivered to the page while the output is off, so the waking touch also lands on the page.
+
+With `sleep_method` set to `auto` the method is chosen each time the screen goes to sleep:
+
+1. `blank` if a connected display is one that does not survive a power-off / power-on cycle: on the list built into `evo-kiosk-screen`, or recorded on this device by the power guard.
+2. `blank` if the power guard cannot be written.
+3. `power_off` otherwise.
+
+`power_off` or `blank` in the overlay overrides the choice.
+
+**Power guard.** While it uses `power_off`, `evo-kiosk-screen` keeps two markers on disk and reads them at session start.
+
+- **At a switch.** Immediately before an output is switched off, and again before it is switched back on, a marker is written; it is removed once the device has stayed up for two seconds after the call. A marker that was written during an earlier boot means the device went down while the display was switching. The connected displays are recorded at once.
+- **While the output is off.** A second marker is on disk from the switch-off until the wake. A marker that was written during an earlier boot means the device stopped, by a hang or a power cut, while the display was off. The stop is counted against each display that was connected. Two stops in a row record the display. A sleep of thirty minutes or more that ends in a normal wake starts the count again.
+
+From the session after a display is recorded, the screen blanks instead of powering off. Each counted stop and each record is logged as a warning (`evo-kiosk-screen` in the journal). A display is identified by board name, connector and EDID manufacturer and product code. A wake that arrives while a sleep is still inside its two seconds is carried out as soon as they have passed.
+
+An orderly stop of the kiosk session, a shutdown or restart of the device included, wakes the screen first and is not counted. Power that is cut twice in a row while the screen is off is counted like any other stop and records the display; `sleep_method` set to `power_off`, or deleting the record, brings the power-off back.
+
+| File | Role |
+| --- | --- |
+| `/var/lib/evo/settings/kiosk/screen-state/power_change_pending` | Power guard marker; present only while an output is switching off or on |
+| `/var/lib/evo/settings/kiosk/screen-state/output_off` | Power guard marker; present while an output is switched off |
+| `/var/lib/evo/settings/kiosk/screen-state/off_period_stops` | Stops counted while an output was off. Delete the file to start the count again |
+| `/var/lib/evo/settings/kiosk/screen-state/power_off_unsafe` | Displays recorded by the power guard. Delete the file to forget them |
+| `$XDG_RUNTIME_DIR/evo-kiosk-screen.asleep` | Present while the screen is asleep; holds the method in use |
+| `$XDG_RUNTIME_DIR/evo-kiosk-blank` | Blank request; present while the screen is asleep with `blank` |
+| `$XDG_RUNTIME_DIR/evo-kiosk-blank.shown` | Written by `evo-kiosk-browser`; present exactly while its black cover is on screen |
+
+`evo-kiosk-screen status`, run as the kiosk user, prints the configured and resolved method, the reason, the connected display keys, whether the screen is asleep, whether the browser's cover is up and the number of stops counted against a connected display (`off_period_stops`). If a blank request is not confirmed by the browser within two seconds, `evo-kiosk-screen` logs a warning and leaves the request in place.
 
 ## Autostart
 

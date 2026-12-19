@@ -1,0 +1,684 @@
+#!/bin/sh
+# SPDX-License-Identifier: BUSL-1.1
+#
+# evo-kiosk-screen — put the kiosk screen to sleep and wake it.
+#
+# Usage: evo-kiosk-screen sleep | wake | recover | status
+#
+# Called by:
+#   - the swayidle child that evo-kiosk-watch-settings manages:
+#     `sleep` on the idle timeout, `wake` on the next input.
+#   - evo-kiosk-watch-settings itself: `recover` once at session
+#     start, `wake` whenever it stops or replaces the idle timer.
+#
+# Runs as the kiosk service user inside the wayland session. NEVER
+# runs as root.
+#
+# Two sleep methods:
+#
+#   power_off  The display output is switched off through
+#              wlr-output-power-management (`wlopm`). The panel
+#              loses its signal and goes to standby. Waking
+#              switches the output back on. Each switch is a full
+#              modeset in the graphics driver.
+#
+#   blank      The output stays driven. The kiosk browser covers
+#              the page with a black surface for as long as the
+#              blank flag file exists. No modeset happens at sleep
+#              or at wake.
+#
+# The method is chosen each time the screen goes to sleep:
+#
+#   1. The `sleep_method` overlay, when it names `power_off` or
+#      `blank`, wins. `auto` (the default) continues below.
+#   2. `blank` when a connected display is on the list of displays
+#      that do not survive a power-off / power-on cycle — the list
+#      built into this script, or the list this device recorded for
+#      itself (see the power guard).
+#   3. `blank` when the power guard cannot be written.
+#   4. `power_off` otherwise.
+#
+# Power guard. Switching an output off, or back on, is the one kind
+# of step here that can take a whole machine down with it, and a
+# machine can also stop later, while the output is still off. The
+# guard watches both and reads what it finds at session start.
+#
+#   At a switch. Immediately before each switch a marker is written
+#   and flushed to disk; it is removed once the machine has stayed
+#   up for a few seconds afterwards. A marker written during an
+#   earlier boot means the machine went down inside that window.
+#   The displays that were connected are recorded at once.
+#
+#   While the output is off. A second marker is on disk from the
+#   switch-off until the wake. A marker written during an earlier
+#   boot means the machine stopped, by a hang or a power cut, with
+#   the display off. The stop is counted against each display that
+#   was connected. Two stops in a row record the display. A sleep
+#   of thirty minutes or more that ends in a normal wake starts the
+#   count again.
+#
+# From the session after a display is recorded the screen blanks
+# instead of powering off. Deleting
+# <settings>/screen-state/power_off_unsafe forgets the record.
+#
+# Files:
+#   $XDG_RUNTIME_DIR/evo-kiosk-screen.asleep   present while asleep;
+#                                              holds the method used
+#   $XDG_RUNTIME_DIR/evo-kiosk-blank           blank flag read by
+#                                              evo-kiosk-browser
+#   $XDG_RUNTIME_DIR/evo-kiosk-blank.shown     written by
+#                                              evo-kiosk-browser while
+#                                              its black cover is up
+#   <settings>/sleep_method                    auto | power_off | blank
+#   <settings>/screen-state/power_change_pending
+#                                              power guard marker for
+#                                              one switch
+#   <settings>/screen-state/output_off         power guard marker for
+#                                              the time an output is
+#                                              off
+#   <settings>/screen-state/off_period_stops   stops counted while an
+#                                              output was off
+#   <settings>/screen-state/power_off_unsafe   displays recorded by
+#                                              the power guard
+#
+# <settings> is /var/lib/evo/settings/kiosk.
+
+set -eu
+
+SETTINGS_DIR="${KIOSK_SETTINGS_DIR:-/var/lib/evo/settings/kiosk}"
+RUN_DIR="${XDG_RUNTIME_DIR:-/tmp}"
+STATE_DIR="${SETTINGS_DIR}/screen-state"
+
+# Test seams. Never set on a device.
+SYS_ROOT="${EVO_KIOSK_SYS_ROOT:-}"
+SETTLE_SECONDS="${EVO_KIOSK_POWER_SETTLE_SECONDS:-2}"
+
+ASLEEP_FILE="${RUN_DIR}/evo-kiosk-screen.asleep"
+BLANK_FLAG="${RUN_DIR}/evo-kiosk-blank"
+BLANK_SHOWN="${RUN_DIR}/evo-kiosk-blank.shown"
+LOCK_FILE="${RUN_DIR}/evo-kiosk-screen.lock"
+PENDING_FILE="${STATE_DIR}/power_change_pending"
+OFF_FILE="${STATE_DIR}/output_off"
+STOPS_FILE="${STATE_DIR}/off_period_stops"
+UNSAFE_FILE="${STATE_DIR}/power_off_unsafe"
+
+# A display is recorded after this many stops in a row with its
+# output off. A sleep at least this long that ends in a normal wake
+# starts the count again.
+OFF_STOPS_TO_RECORD=2
+OFF_PERIOD_CLEAR_SECONDS=1800
+
+# Upper bound on one power switch call. The kiosk unit is given ten
+# seconds to stop. A wake that starts during a stop may first wait
+# for a sleep to settle, then switch on and settle itself; all of
+# that must fit inside the ten seconds.
+POWER_SWITCH_TIMEOUT_SECONDS=3
+
+log() {
+    printf '[kiosk-screen] %s\n' "$*"
+}
+
+warn() {
+    log "WARN: $*"
+    if command -v logger >/dev/null 2>&1; then
+        logger -t evo-kiosk-screen -p user.warning -- "$*" 2>/dev/null || true
+    fi
+}
+
+# Read a single-line overlay file; fall back to $2 if unreadable or blank.
+read_overlay() {
+    file="${SETTINGS_DIR}/$1"
+    if [ -r "${file}" ]; then
+        v=$(head -n 1 "${file}" 2>/dev/null | tr -d '\r\n' || true)
+        if [ -n "${v}" ]; then
+            printf '%s' "${v}"
+            return 0
+        fi
+    fi
+    printf '%s' "$2"
+}
+
+boot_id() {
+    cat "${SYS_ROOT}/proc/sys/kernel/random/boot_id" 2>/dev/null || printf 'unknown\n'
+}
+
+# Whole seconds since boot, or `unknown`.
+uptime_seconds() {
+    up=$(head -n 1 "${SYS_ROOT}/proc/uptime" 2>/dev/null | sed 's/[^0-9].*$//' || true)
+    if is_number "${up}"; then
+        printf '%s' "${up}"
+    else
+        printf 'unknown'
+    fi
+}
+
+is_number() {
+    case "$1" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    return 0
+}
+
+# First value of field $1 in marker file $2.
+marker_field() {
+    sed -n "s/^$1=//p" "$2" 2>/dev/null | head -n 1 || true
+}
+
+# True when a marker's boot id $1 names a boot before the current
+# one, $2.
+earlier_boot() {
+    [ -n "$1" ] && [ "$1" != "unknown" ] && [ "$2" != "unknown" ] && [ "$1" != "$2" ]
+}
+
+# Board name: DMI on PC hardware, the device-tree model elsewhere.
+board_id() {
+    for f in "${SYS_ROOT}/sys/class/dmi/id/board_name" \
+             "${SYS_ROOT}/proc/device-tree/model"; do
+        if [ -r "${f}" ]; then
+            v=$(tr -d '\000' < "${f}" 2>/dev/null | head -n 1 \
+                | tr -c 'A-Za-z0-9._\n-' '_' | tr -d '\n' || true)
+            if [ -n "${v}" ]; then
+                printf '%s' "${v}"
+                return 0
+            fi
+        fi
+    done
+    printf 'unknown'
+}
+
+# One line per connected display: <board>|<connector>|<edid id>.
+# The EDID id is the manufacturer and product code (EDID bytes
+# 8-11) in hex, so two panels of the same model share a key.
+# Always prints at least one line.
+display_keys() {
+    board=$(board_id)
+    found=0
+    for st in "${SYS_ROOT}"/sys/class/drm/card*-*/status; do
+        [ -r "${st}" ] || continue
+        [ "$(cat "${st}" 2>/dev/null || true)" = "connected" ] || continue
+        dir=${st%/status}
+        conn=${dir##*/}
+        conn=${conn#card*-}
+        edid=$(od -An -tx1 -j8 -N4 "${dir}/edid" 2>/dev/null | tr -d ' \n' || true)
+        [ -n "${edid}" ] || edid=unknown
+        printf '%s|%s|%s\n' "${board}" "${conn}" "${edid}"
+        found=1
+    done
+    if [ "${found}" -eq 0 ]; then
+        printf '%s|unknown|unknown\n' "${board}"
+    fi
+}
+
+# Displays known not to survive a power-off / power-on cycle.
+#
+#   NUC8BEB|DP-1|5a641000   Intel NUC8i5BEH, built-in HDMI port
+#                           (DP-1 through the on-board converter),
+#                           1424x280 "3M HDMI" bar panel: the
+#                           machine can stop once the output is
+#                           switched off.
+known_unsafe_key() {
+    case "$1" in
+        'NUC8BEB|DP-1|5a641000') return 0 ;;
+    esac
+    return 1
+}
+
+recorded_unsafe_key() {
+    [ -r "${UNSAFE_FILE}" ] || return 1
+    grep -q -x -F -e "$1" "${UNSAFE_FILE}" 2>/dev/null
+}
+
+# Add display $1 to the recorded list.
+record_unsafe() {
+    if recorded_unsafe_key "$1"; then
+        return 0
+    fi
+    if [ ! -s "${UNSAFE_FILE}" ]; then
+        printf '# Displays this device does not switch off and on safely.\n' \
+            >> "${UNSAFE_FILE}"
+        printf '# Written by evo-kiosk-screen. Delete the file to forget.\n' \
+            >> "${UNSAFE_FILE}"
+    fi
+    printf '# recorded %s\n%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$1" \
+        >> "${UNSAFE_FILE}"
+}
+
+# Stops counted so far against display $1.
+stops_for() {
+    stops=0
+    if [ -r "${STOPS_FILE}" ]; then
+        stops=$(grep -c -x -F -e "$1" "${STOPS_FILE}" 2>/dev/null || true)
+        is_number "${stops}" || stops=0
+    fi
+    printf '%s' "${stops}"
+}
+
+# Create the power guard's directory if needed; succeed when a
+# marker can be written there.
+guard_writable() {
+    mkdir -p "${STATE_DIR}" 2>/dev/null || return 1
+    [ -w "${STATE_DIR}" ]
+}
+
+# The same question without creating anything.
+guard_available() {
+    if [ -d "${STATE_DIR}" ]; then
+        [ -w "${STATE_DIR}" ]
+    else
+        [ -d "${SETTINGS_DIR}" ] && [ -w "${SETTINGS_DIR}" ]
+    fi
+}
+
+configured_method() {
+    v=$(read_overlay sleep_method auto)
+    case "${v}" in
+        auto|power_off|blank) printf '%s' "${v}" ;;
+        *)
+            log "sleep_method '${v}' is not auto, power_off or blank; using auto" >&2
+            printf 'auto'
+            ;;
+    esac
+}
+
+# Print the method the next sleep will use, then the reason on a
+# second line.
+resolve_method() {
+    configured=$(configured_method)
+    case "${configured}" in
+        blank|power_off)
+            printf '%s\nsleep_method overlay\n' "${configured}"
+            return 0
+            ;;
+    esac
+    keys=$(display_keys)
+    old_ifs=${IFS}
+    IFS='
+'
+    set -f
+    for k in ${keys}; do
+        if known_unsafe_key "${k}"; then
+            IFS=${old_ifs}; set +f
+            printf 'blank\ndisplay %s is on the built-in list\n' "${k}"
+            return 0
+        fi
+        if recorded_unsafe_key "${k}"; then
+            IFS=${old_ifs}; set +f
+            printf 'blank\ndisplay %s was recorded by the power guard\n' "${k}"
+            return 0
+        fi
+    done
+    IFS=${old_ifs}; set +f
+    if ! guard_available; then
+        printf 'blank\npower guard not writable at %s\n' "${STATE_DIR}"
+        return 0
+    fi
+    if ! command -v wlopm >/dev/null 2>&1; then
+        printf 'blank\nwlopm not installed\n'
+        return 0
+    fi
+    printf 'power_off\nno record against the connected display\n'
+}
+
+flush_state_dir() {
+    # fsync the named files and the directory entry. `sync FILE`
+    # is fsync(2) in coreutils; the bare fallback flushes everything.
+    sync "$@" "${STATE_DIR}" 2>/dev/null || sync 2>/dev/null || true
+}
+
+# Serialise sleep, wake and recover. Without flock, or without a
+# writable runtime directory, the calls simply run unserialised.
+# Ask the browser for the black cover and wait briefly for its
+# answer. A browser that never answers leaves the page visible; the
+# request stays in place so a browser that starts later honours it.
+request_blank() {
+    : > "${BLANK_FLAG}"
+    tries=0
+    while [ "${tries}" -lt 10 ]; do
+        [ -e "${BLANK_SHOWN}" ] && return 0
+        sleep 0.2
+        tries=$((tries + 1))
+    done
+    warn "blank requested but the kiosk browser did not confirm the cover; the page may stay visible"
+}
+
+take_lock() {
+    command -v flock >/dev/null 2>&1 || return 0
+    ( : >> "${LOCK_FILE}" ) 2>/dev/null || return 0
+    exec 9>>"${LOCK_FILE}"
+    flock 9 2>/dev/null || true
+}
+
+do_sleep() {
+    if [ -e "${ASLEEP_FILE}" ]; then
+        return 0
+    fi
+    resolved=$(resolve_method)
+    method=$(printf '%s\n' "${resolved}" | sed -n '1p')
+    reason=$(printf '%s\n' "${resolved}" | sed -n '2p')
+    case "${method}" in
+        blank)
+            request_blank
+            ;;
+        power_off)
+            # Power-off is only used when it can be guarded. An
+            # operator who set sleep_method=power_off gets it
+            # regardless.
+            if [ "$(configured_method)" != "power_off" ] && ! guard_writable; then
+                method=blank
+                reason="power guard not writable at ${STATE_DIR}"
+                request_blank
+            else
+                guard_arm off
+                if ! power_switch off; then
+                    guard_disarm
+                    warn "wlopm --off failed; the screen stays on"
+                    return 0
+                fi
+            fi
+            ;;
+    esac
+    # Recorded before the guard's settle time so that a wake queued
+    # behind this call finds the screen asleep.
+    printf '%s\n' "${method}" > "${ASLEEP_FILE}"
+    if [ "${method}" = "power_off" ]; then
+        # The off marker goes to disk before the switch marker
+        # leaves it, so the output is never off unmarked.
+        guard_settle
+        off_period_begin
+        guard_disarm
+    fi
+    log "asleep: ${method} (${reason})"
+}
+
+# A signal that reaches this script proves the machine is still
+# running, which is all the switch marker asks, so the marker goes.
+# The shell runs a handler between two commands, never inside one:
+# once the switch call has been started it has also returned.
+#
+# During a switch-on: after the call the screen is on, so the sleep
+# state and the off marker go too. Before the call the output is
+# still off, so both stay and the next wake powers the output on.
+guard_signalled_on() {
+    if [ "${SWITCH_CALLED}" -eq 1 ]; then
+        rm -f "${PENDING_FILE}" "${ASLEEP_FILE}" "${OFF_FILE}"
+    else
+        rm -f "${PENDING_FILE}"
+    fi
+    exit 0
+}
+
+# During a switch-off: once the sleep state is recorded the output
+# is off, the next wake still powers it on, and the time the output
+# is off is marked from here.
+guard_signalled_off() {
+    if [ -e "${ASLEEP_FILE}" ]; then
+        off_period_begin
+    fi
+    rm -f "${PENDING_FILE}"
+    exit 0
+}
+
+# Arm the power guard for one switch: write the marker, flush it,
+# and make sure a signal cannot leave it behind. The handler is set
+# before the marker is written, so no signal can find the marker on
+# disk without it. $1 is `off` or `on`.
+GUARD_ARMED=0
+SWITCH_CALLED=0
+guard_arm() {
+    GUARD_ARMED=0
+    SWITCH_CALLED=0
+    if guard_writable; then
+        if [ "$1" = "on" ]; then
+            trap 'guard_signalled_on' INT TERM HUP
+        else
+            trap 'guard_signalled_off' INT TERM HUP
+        fi
+        if {
+            printf 'boot=%s\n' "$(boot_id)"
+            printf 'change=%s\n' "$1"
+            display_keys | sed 's/^/key=/'
+        } > "${PENDING_FILE}" 2>/dev/null; then
+            GUARD_ARMED=1
+            flush_state_dir "${PENDING_FILE}"
+        else
+            trap - INT TERM HUP
+        fi
+    fi
+    if [ "${GUARD_ARMED}" -eq 0 ]; then
+        warn "power guard could not be written; switching the display $1 unguarded"
+    fi
+}
+
+# Give the machine the settle time after a guarded switch.
+guard_settle() {
+    if [ "${GUARD_ARMED}" -eq 1 ] && [ "${SETTLE_SECONDS}" != "0" ]; then
+        sleep "${SETTLE_SECONDS}"
+    fi
+}
+
+# Disarm the power guard: the machine stayed up through the switch.
+guard_disarm() {
+    if [ "${GUARD_ARMED}" -eq 1 ]; then
+        rm -f "${PENDING_FILE}"
+        flush_state_dir
+        trap - INT TERM HUP
+        GUARD_ARMED=0
+    fi
+}
+
+# The output is off and the machine is still up. From here until the
+# wake a marker on disk says so. It names the displays that were
+# connected before the switch.
+off_period_begin() {
+    if [ ! -d "${STATE_DIR}" ] || [ ! -w "${STATE_DIR}" ]; then
+        return 0
+    fi
+    if {
+        printf 'boot=%s\n' "$(boot_id)"
+        printf 'since=%s\n' "$(uptime_seconds)"
+        if [ -r "${PENDING_FILE}" ]; then
+            sed -n '/^key=/p' "${PENDING_FILE}"
+        else
+            display_keys | sed 's/^/key=/'
+        fi
+    } > "${OFF_FILE}" 2>/dev/null; then
+        flush_state_dir "${OFF_FILE}"
+    fi
+}
+
+# The screen is awake again. $1 is 1 when the output was switched
+# back on. A sleep of OFF_PERIOD_CLEAR_SECONDS or more that ends
+# this way starts the count of stops again.
+off_period_end() {
+    if [ ! -e "${OFF_FILE}" ]; then
+        return 0
+    fi
+    if [ "$1" = "1" ] && [ -e "${STOPS_FILE}" ] \
+            && [ "$(marker_field boot "${OFF_FILE}")" = "$(boot_id)" ]; then
+        began=$(marker_field since "${OFF_FILE}")
+        ended=$(uptime_seconds)
+        if is_number "${began}" && is_number "${ended}" \
+                && [ $((ended - began)) -ge "${OFF_PERIOD_CLEAR_SECONDS}" ]; then
+            rm -f "${STOPS_FILE}"
+            log "the display was off for $(((ended - began) / 60)) minutes and woke; the count of stops starts again"
+        fi
+    fi
+    rm -f "${OFF_FILE}"
+    flush_state_dir
+}
+
+# Switch every output `off` or `on`. Fails when wlopm does.
+power_switch() {
+    if command -v timeout >/dev/null 2>&1; then
+        timeout "${POWER_SWITCH_TIMEOUT_SECONDS}" wlopm "--$1" '*'
+    else
+        wlopm "--$1" '*'
+    fi
+}
+
+do_wake() {
+    rm -f "${BLANK_FLAG}"
+    if [ ! -e "${ASLEEP_FILE}" ]; then
+        return 0
+    fi
+    method=$(head -n 1 "${ASLEEP_FILE}" 2>/dev/null | tr -d '\r\n' || true)
+    if [ "${method}" = "power_off" ]; then
+        guard_arm on
+        switched_on=1
+        SWITCH_CALLED=1
+        if ! power_switch on; then
+            switched_on=0
+            warn "wlopm --on did not succeed"
+        fi
+        guard_settle
+        off_period_end "${switched_on}"
+        guard_disarm
+    fi
+    rm -f "${ASLEEP_FILE}"
+    log "awake (was ${method:-unknown})"
+}
+
+# The machine stopped during an earlier boot while an output was
+# off. Count the stop against each display named in the off marker,
+# and record a display on the stop that completes the run.
+count_off_period_stop() {
+    learned=0
+    while IFS= read -r k; do
+        [ -n "${k}" ] || continue
+        if recorded_unsafe_key "${k}"; then
+            continue
+        fi
+        if [ ! -s "${STOPS_FILE}" ]; then
+            printf '# Stops of this device while a display was switched off.\n' \
+                >> "${STOPS_FILE}"
+            printf '# Written by evo-kiosk-screen. Delete the file to forget.\n' \
+                >> "${STOPS_FILE}"
+        fi
+        printf '# counted %s\n%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${k}" \
+            >> "${STOPS_FILE}"
+        counted=$(stops_for "${k}")
+        if [ "${counted}" -ge "${OFF_STOPS_TO_RECORD}" ]; then
+            record_unsafe "${k}"
+            learned=1
+            warn "the machine stopped ${counted} times while the display was switched off;" \
+                 "the screen will blank instead of powering off for: ${k}"
+        else
+            warn "the machine stopped while the display was switched off" \
+                 "(${counted} of ${OFF_STOPS_TO_RECORD});" \
+                 "at ${OFF_STOPS_TO_RECORD} the screen will blank instead of powering off for: ${k}"
+        fi
+    done <<EOF
+$(sed -n 's/^key=//p' "${OFF_FILE}" 2>/dev/null || true)
+EOF
+    if [ "${learned}" -eq 1 ]; then
+        # The run is complete; a later record starts from nothing.
+        rm -f "${STOPS_FILE}"
+        flush_state_dir "${UNSAFE_FILE}"
+    elif [ -e "${STOPS_FILE}" ]; then
+        flush_state_dir "${STOPS_FILE}"
+    fi
+}
+
+# Session start. A new compositor has every output on, so any
+# sleep state left by the previous session is void. Then read the
+# power guard: first the switch marker, then the off marker. A stop
+# at a switch is recorded at once and is not counted a second time.
+do_recover() {
+    rm -f "${ASLEEP_FILE}" "${BLANK_FLAG}"
+    if [ ! -r "${PENDING_FILE}" ] && [ ! -r "${OFF_FILE}" ]; then
+        return 0
+    fi
+    now=$(boot_id)
+    at_switch=0
+    if [ -r "${PENDING_FILE}" ]; then
+        if earlier_boot "$(marker_field boot "${PENDING_FILE}")" "${now}"; then
+            change=$(marker_field change "${PENDING_FILE}")
+            case "${change}" in
+                off|on) ;;
+                *) change="off or on" ;;
+            esac
+            recorded=""
+            while IFS= read -r k; do
+                [ -n "${k}" ] || continue
+                record_unsafe "${k}"
+                recorded="${recorded} ${k}"
+            done <<EOF
+$(sed -n 's/^key=//p' "${PENDING_FILE}" 2>/dev/null || true)
+EOF
+            warn "the machine went down while the display was switching ${change};" \
+                 "the screen will blank instead of powering off for:${recorded}"
+            if [ -e "${UNSAFE_FILE}" ]; then
+                flush_state_dir "${UNSAFE_FILE}"
+            fi
+            at_switch=1
+        else
+            log "power guard marker from the current boot ignored"
+        fi
+    fi
+    if [ -r "${OFF_FILE}" ] && [ "${at_switch}" -eq 0 ]; then
+        if earlier_boot "$(marker_field boot "${OFF_FILE}")" "${now}"; then
+            count_off_period_stop
+        else
+            log "power guard off marker from the current boot ignored"
+        fi
+    fi
+    rm -f "${PENDING_FILE}" "${OFF_FILE}"
+    flush_state_dir
+}
+
+do_status() {
+    if [ -e "${ASLEEP_FILE}" ]; then
+        printf 'asleep=%s\n' "$(head -n 1 "${ASLEEP_FILE}" 2>/dev/null | tr -d '\r\n' || true)"
+    else
+        printf 'asleep=no\n'
+    fi
+    if [ -e "${BLANK_SHOWN}" ]; then
+        printf 'cover=shown\n'
+    else
+        printf 'cover=hidden\n'
+    fi
+    printf 'configured=%s\n' "$(configured_method)"
+    resolved=$(resolve_method)
+    printf 'method=%s\n' "$(printf '%s\n' "${resolved}" | sed -n '1p')"
+    printf 'reason=%s\n' "$(printf '%s\n' "${resolved}" | sed -n '2p')"
+    display_keys | sed 's/^/display=/'
+    if [ -e "${PENDING_FILE}" ]; then
+        printf 'power_change_pending=yes\n'
+    else
+        printf 'power_change_pending=no\n'
+    fi
+    # The highest count against a connected display.
+    most=0
+    while IFS= read -r k; do
+        [ -n "${k}" ] || continue
+        counted=$(stops_for "${k}")
+        if [ "${counted}" -gt "${most}" ]; then
+            most=${counted}
+        fi
+    done <<EOF
+$(display_keys)
+EOF
+    printf 'off_period_stops=%s\n' "${most}"
+}
+
+case "${1:-}" in
+    sleep)
+        take_lock
+        do_sleep
+        ;;
+    wake)
+        take_lock
+        do_wake
+        ;;
+    recover)
+        take_lock
+        do_recover
+        ;;
+    status)
+        do_status
+        ;;
+    *)
+        printf 'usage: %s sleep|wake|recover|status\n' "$(basename "$0")" >&2
+        exit 2
+        ;;
+esac

@@ -258,7 +258,7 @@ install_packages() {
 
 install_helper_scripts() {
   local bin
-  for bin in evo-kiosk-preflight evo-kiosk-launch evo-kiosk-session evo-kiosk-watch-settings evo-kiosk-osk-theme evo-kiosk-plymouth-handoff; do
+  for bin in evo-kiosk-preflight evo-kiosk-launch evo-kiosk-session evo-kiosk-watch-settings evo-kiosk-screen evo-kiosk-osk-theme evo-kiosk-plymouth-handoff; do
     local src="${LAYER_DIR}/bin/${bin}"
     local dst="/usr/local/bin/${bin}"
     [[ -f "${src}" ]] || fail "Missing helper ${src}"

@@ -76,7 +76,7 @@ failure_mode = "scale + rotation ignored; falls back to compositor defaults; kio
 
 [[capability_intent]]
 id = "output_power_management"
-need = "drive DPMS-equivalent screen power-off on operator-configured idle timeout (labwc 0.9.8 has no <idle> config element and delegates to an external idle-notify client — see labwc-config(5))"
+need = "drive DPMS-equivalent screen power-off on operator-configured idle timeout (labwc 0.9.8 has no <idle> config element and delegates to an external idle-notify client — see labwc-config(5)); evo-kiosk-screen blanks the screen instead, without this protocol, on a display that does not survive a power-off / power-on cycle"
 access_path = "display/wlr-output-power-management-v1"
 failure_mode = "idle timeout never enforced; screen stays on indefinitely regardless of sleep_timeout_seconds setting"
 
@@ -143,7 +143,7 @@ failure_mode = "operator-configured sleep timeout never enforced (labwc 0.9.8 ha
 
 [[required_binaries]]
 name = "wlopm"
-failure_mode = "swayidle timeout fires but no output-power action executes; screen stays on indefinitely on idle"
+failure_mode = "the output cannot be powered off on idle; evo-kiosk-screen blanks the screen instead and the panel stays lit"
 
 required_kernel_modules = []
 
